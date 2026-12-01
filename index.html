@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-SzQiu0wOCxWKHTuGuUjOya/AbDaw4QzS+40wDmW7gig='; style-src 'sha256-xCMEKThKGH0kxVdBY0U+E7oKVx/Y4+gJb1b9HzfXxzw='; img-src data: blob: 'self'; connect-src https://generativelanguage.googleapis.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-h9/pOZ2eRPDkolfIXuV1XFad29PIljZ6Yp7q/qu8FsA='; style-src 'sha256-xCMEKThKGH0kxVdBY0U+E7oKVx/Y4+gJb1b9HzfXxzw='; img-src data: blob: 'self'; connect-src https://generativelanguage.googleapis.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
 <link rel="manifest" href="manifest.webmanifest">
@@ -403,6 +403,7 @@ function pickModels(names){
   var s=function(a,b){return ver(b)-ver(a)};lite.sort(s);fl.sort(s);
   return lite.concat(fl);
 }
+var KW_TARGET=50,KW_SCHEMA={type:"OBJECT",properties:{keywords:{type:"ARRAY",items:{type:"STRING"}}},required:["keywords"]};
 var SCHEMA={type:"OBJECT",properties:{
   image_type:{type:"STRING",enum:TYPES},
   visible_elements:{type:"ARRAY",items:{type:"STRING"}},
@@ -414,19 +415,19 @@ function promptMain(){
   return "You are a senior stock-photo metadata editor for "+PLATFORM.name+". Analyse the image and return JSON only.\n"+
   "Step 1: pick image_type from the allowed list and list visible_elements: only things clearly visible (subject, secondary elements, setting, colours, light, angle, composition, mood).\n"+
   "Step 2: description: ONE natural, professional English sentence, 100 to "+Math.min(prefs.descMax,PLATFORM.descMax+50)+" characters, never more than "+prefs.descMax+". Main subject first, then key elements, place only if identifiable, and a concept or use only if clearly supported. No hype, no brand names, no people names, nothing that is not visible. Not generic.\n"+
-  "Step 3: keywords: up to 50 unique English keywords or short phrases (max 3 words), most important first: main subject, secondary elements, setting, colours, light, composition, mood, clearly supported concepts, likely buyer search terms and useful synonyms. Every keyword must be supported by what is visible. Do NOT pad: if only 20 accurate keywords exist, return 20 (minimum 7 for a valid image). No brand names, no filler such as photo, image, stock, hd.\n"+
+  "Step 3: keywords: return exactly 50 unique English keywords or short phrases (max 3 words), most important first: main subject, secondary elements, specific details, setting, colours, light, composition and camera view, mood and emotion, style, clearly supported concepts and themes, likely buyer search terms, useful synonyms and related terms. Every keyword must be accurate and relevant to what is visible or clearly implied; never repeat a word in singular and plural form or as the same idea twice. No brand names, no filler such as photo, image, stock, hd.\n"+
   "Step 4: category: the single best "+PLATFORM.name+" category. title: short internal title, max 70 characters.\n"+
   "Adapt to the image type. Guidance per type: "+TYPE_HINTS+"\nIf the image is unclear, describe only what you are sure of. Never invent places, people, activities or objects.";
 }
 function promptReview(draft){
   return "You are a strict reviewer of stock-photo metadata for "+PLATFORM.name+". Compare this draft with the image. Remove or correct any description detail or keyword that is not clearly visible or is misleading, remove duplicates, keep the order of importance, do not add invented items, and keep the description under "+prefs.descMax+" characters. Return the same JSON structure. Draft: "+JSON.stringify(draft);
 }
-function callModel(b64,promptText){
+function callModel(b64,promptText,schema){
   var parts=[{text:promptText},{inline_data:{mime_type:"image/jpeg",data:b64}}];
   var tries=0;
   function body(){
     var g={responseMimeType:"application/json",temperature:0.3,maxOutputTokens:3072};
-    if(!noSchema)g.responseSchema=SCHEMA;
+    if(!noSchema)g.responseSchema=schema||SCHEMA;
     return JSON.stringify({contents:[{parts:parts}],generationConfig:g});
   }
   function attempt(){
@@ -655,6 +656,20 @@ function alias(ex,file){
   }
   return Promise.resolve();
 }
+function promptMore(r,n){
+  return "You are a stock-photo keyword editor for "+PLATFORM.name+". Look at the image. Description: "+r.description+"\nKeywords already chosen (do not repeat them, and do not give plural or singular twins of them): "+JSON.stringify(r.keywords)+"\nReturn JSON with exactly "+n+" MORE unique English keywords or short phrases (max 3 words) that are accurate and relevant to this image: synonyms and related terms, specific details, colours, light, composition, camera view, mood and emotion, style, clearly supported concepts and themes, likely buyer search terms. Most important first. No brand names, no filler such as photo, image, stock, hd. Do not invent things that are not there.";
+}
+function topUp(b64,r,round){
+  if(r.flags.indexOf("kw")>=0||r.keywords.length>=KW_TARGET||round>=3)return Promise.resolve(r);
+  var need=PLATFORM.kwMax-r.keywords.length;
+  return callModel(b64,promptMore(r,need),KW_SCHEMA).then(function(j){
+    var o=modelText(j),more=Array.isArray(o.keywords)?o.keywords:[];
+    var m=reviewLocal({image_type:r.imageType,title:r.title,description:r.description,category:r.category,keywords:r.keywords.concat(more)});
+    m.flags=r.flags.concat(m.flags.filter(function(f){return r.flags.indexOf(f)<0}));
+    if(m.keywords.length<=r.keywords.length)return r;
+    return topUp(b64,m,round+1);
+  }).catch(function(e){if(e.message==="OFFLINE"||e.message==="QUOTA_ALL"||e.message==="stopped")throw e;return r});
+}
 function analyse(file,buf,hash){
   var b64;
   return prepare(file,buf).then(function(x){b64=x;buf=null;return callModel(b64,promptMain())}).then(function(j){
@@ -665,6 +680,8 @@ function analyse(file,buf,hash){
       }).catch(function(e){if(e.message==="OFFLINE"||e.message==="QUOTA_ALL"||e.message==="stopped")throw e;return r});
     }
     return r;
+  }).then(function(r){
+    return topUp(b64,r,0);
   }).then(function(r){
     if(!prefs.reviewAI||r.flags.indexOf("kw")>=0)return r;
     return callModel(b64,promptReview({description:r.description,keywords:r.keywords,category:r.category})).then(function(j3){
